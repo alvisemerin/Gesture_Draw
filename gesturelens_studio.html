@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GestureLens Studio</title>
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@600&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0}
+body{height:100vh;background:#0c0a1d;color:#eef0ff;font:14px/1.5 system-ui,sans-serif;overflow:hidden}
+canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:contain}
+.panel{position:fixed;background:#14112bcc;border:1px solid #ffffff22;border-radius:14px;padding:10px;backdrop-filter:blur(10px)}
+#hud{right:12px;bottom:12px;width:270px;display:grid;grid-template-columns:auto 1fr;gap:3px 12px}
+#hud b{text-align:right}
+#hud i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+#bar{left:12px;top:12px;right:12px;display:flex;flex-wrap:wrap;gap:6px;width:fit-content}
+button{font:inherit;color:inherit;background:#ffffff14;border:1px solid #ffffff22;border-radius:8px;padding:5px 11px;cursor:pointer}
+button:hover,button:focus-visible{border-color:#00f5ff}
+#start{position:fixed;inset:0;z-index:2;overflow:auto;background:#0c0a1d;padding:6vh 20px}
+#start>div{max-width:620px;margin:auto}
+h1{font:600 clamp(26px,6vw,46px)/1.15 Unbounded,sans-serif;margin-bottom:18px;color:#00f5ff;text-shadow:4px 3px #ff3ea5}
+td{padding:5px 14px 5px 0;border-bottom:1px solid #ffffff18;vertical-align:top}
+table{border-collapse:collapse;margin:16px 0 22px}
+#go{background:#00f5ff;color:#0c0a1d;font-weight:700;padding:11px 24px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas><canvas id="ink"></canvas><canvas id="fxl"></canvas><canvas id="ui"></canvas>
+<div id="bar" class="panel">
+<button data-a="color">Color</button><button data-a="brush">Brush</button><button data-a="undo">Undo</button><button data-a="redo">Redo</button><button data-a="clear">Clear</button><button data-a="lens">Lens</button><button data-a="pin">Pin</button><button data-a="prev">Prev filter</button><button data-a="next">Next filter</button><button data-a="photo">Photo</button><button data-a="record">Record</button><button data-a="skel">Skeleton</button><button data-a="mute">Sound</button><button data-a="help">Gestures</button>
+</div>
+<div id="hud" class="panel"></div>
+<div id="start"><div>
+<h1>GestureLens Studio</h1>
+<p>Draw in the air and hold live filters between your hands. Video stays on your computer.</p>
+<table>
+<tr><td>Pinch index + thumb</td><td>Draw. Pinch twice quickly to change color</td></tr>
+<tr><td>Touch both pinches together</td><td>Open or close the lens, then pull your hands apart</td></tr>
+<tr><td>Pinky + thumb</td><td>Right hand: next filter. Left hand: previous</td></tr>
+<tr><td>Middle + thumb</td><td>In lens: pin or unpin. Drawing: left hand changes brush size</td></tr>
+<tr><td>Fist</td><td>Erase</td></tr>
+<tr><td>Both palms open, 2 s</td><td>Clear the canvas</td></tr>
+<tr><td>Peace sign, 1.5 s</td><td>One hand: photo. Both hands: start or stop recording</td></tr>
+<tr><td>Keys</td><td>Ctrl+Z undo, Ctrl+Y redo, S skeleton, 1–9 filter</td></tr>
+</table>
+<button id="go">Start camera</button> <span id="msg" role="status"></span>
+</div></div>
+
+<script type="module">
+const $=id=>document.getElementById(id), video=document.createElement('video');
+video.muted=true; video.playsInline=true;
+const glc=$('gl'), ink=$('ink'), fxl=$('fxl'), ui=$('ui'), out=document.createElement('canvas');
+const ic=ink.getContext('2d'), fc=fxl.getContext('2d'), uc=ui.getContext('2d'), oc=out.getContext('2d');
+const COLORS=[['Neon Cyan','#00f5ff'],['Crimson','#ff2b55'],['Gold','#ffd23f'],['Lime','#7cff4f'],['Violet','#a06bff'],['White','#ffffff']];
+const SIZES=[['Small',4],['Medium',9],['Large',18]];
+const FX=['Noir','Water Ripple','Duotone','Retro CRT','Neon Edges','Mosaic','Thermal','Negative','Privacy Glass'];
+let W,H,gl,U,handModel,poseModel,HC,PC,ac,rec;
+let strokes=[],redo=[],dirty=true,color=0,size=1,effect=0,shape=false,pinned=false,quad=null,past=[];
+let skel=true,sound=true,latch=false,drawHand='R',clearAt=0,peaceAt=0,peaceN=0,peaceDone=false,shotAt=0,pinCool=0,last=0,fps=0,lastVideo=-1;
+const fresh=()=>({f:{},stroke:null,tapAt:0});
+const hands={L:fresh(),R:fresh()};
+
+// ---------- sound ----------
+function beep(a,b,d=.08){
+  if(!sound||!ac)return;
+  const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
+  o.frequency.setValueAtTime(a,t); o.frequency.exponentialRampToValueAtTime(b,t+d);
+  g.gain.setValueAtTime(.08,t); g.gain.exponentialRampToValueAtTime(.001,t+d);
+  o.connect(g).connect(ac.destination); o.start(); o.stop(t+d);
+}
+
+// ---------- actions ----------
+const add=s=>{strokes.push(s);redo=[];dirty=true};
+const save=(blob,ext)=>{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`gesturelens-${Date.now()}.${ext}`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)};
+const compose=()=>[glc,ink,fxl].forEach(c=>oc.drawImage(c,0,0));
+const A={
+  color(){color=(color+1)%COLORS.length;beep(900,600)},
+  brush(){size=(size+1)%3;beep(500,700)},
+  undo(){if(strokes.length){redo.push(strokes.pop());dirty=true}},
+  redo(){if(redo.length){strokes.push(redo.pop());dirty=true}},
+  clear(){add({clear:true});beep(600,100,.3)},
+  lens(){shape=!shape;pinned=false;quad=null;past=[];beep(150,900,.35)},
+  pin(){if(shape&&(pinned||quad)){if(!pinned&&past.length)quad=past[0].q;pinned=!pinned;beep(700,1000)}},
+  next(){effect=(effect+1)%9;beep(880,1320,.2)},
+  prev(){effect=(effect+8)%9;beep(1320,880,.2)},
+  photo(){if(W)shotAt=performance.now()+3000},
+  record(){
+    if(!W)return;
+    if(rec){rec.stop();rec=null;return}
+    out.width=W;out.height=H;compose();
+    const type=MediaRecorder.isTypeSupported('video/mp4')?'video/mp4':'video/webm', parts=[];
+    rec=new MediaRecorder(out.captureStream(30),{mimeType:type});
+    rec.ondataavailable=e=>parts.push(e.data);
+    rec.onstop=()=>save(new Blob(parts,{type}),type.slice(6));
+    rec.start();beep(400,800,.2);
+  },
+  skel(){skel=!skel},
+  mute(){sound=!sound},
+  help(){$('start').hidden=false;$('go').textContent='Back to studio'}
+};
+$('bar').onclick=e=>{const a=e.target.dataset.a;if(a){A[a]();e.target.blur()}};
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(e.ctrlKey||e.metaKey){
+    if(k==='z'){e.preventDefault();e.shiftKey?A.redo():A.undo()}
+    if(k==='y'){e.preventDefault();A.redo()}
+    return;
+  }
+  const map={s:'skel',c:'color',b:'brush',l:'lens',f:'pin',p:'photo',r:'record',m:'mute',arrowright:'next',arrowleft:'prev',delete:'clear'};
+  if(map[k])A[map[k]]();
+  if(k>='1'&&k<='9')effect=k-1;
+});
+
+// ---------- WebGL lens filters ----------
+const FRAG=`precision highp float;
+uniform sampler2D V; uniform vec2 R,Q[4]; uniform float t; uniform int on,fx;
+vec3 T(vec2 p){return texture2D(V,vec2(1.-p.x/R.x,p.y/R.y)).rgb;}
+float L(vec3 c){return dot(c,vec3(.299,.587,.114));}
+bool hit(vec2 p,vec2 a,vec2 b){return (a.y>p.y)!=(b.y>p.y) && p.x<(b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x;}
+void main(){
+  vec2 p=vec2(gl_FragCoord.x,R.y-gl_FragCoord.y);
+  vec3 c=T(p); float g=L(c);
+  if(on==1 && (hit(p,Q[0],Q[1]) ^^ hit(p,Q[1],Q[2]) ^^ hit(p,Q[2],Q[3]) ^^ hit(p,Q[3],Q[0]))){
+    if(fx==0) c=vec3(smoothstep(.2,.8,g));
+    else if(fx==1) c=T(p+9.*vec2(sin(p.y*.05+t*5.),cos(p.x*.05+t*4.)));
+    else if(fx==2) c=mix(vec3(1.,.1,.55),vec3(0.,.96,1.),smoothstep(.1,.9,g));
+    else if(fx==3){
+      c=vec3(T(p+vec2(5.,0.)).r,c.g,T(p-vec2(5.,0.)).b)*(.75+.25*sin(p.y*1.8));
+      c+=(fract(sin(dot(p+fract(t),vec2(12.9,78.2)))*43758.5)-.5)*.18;
+    } else if(fx==4){
+      vec2 e=vec2(0.);
+      for(int i=-1;i<2;i++){float f=float(i),w=i==0?2.:1.;
+        e.x+=w*(L(T(p+vec2(1.5,f*1.5)))-L(T(p+vec2(-1.5,f*1.5))));
+        e.y+=w*(L(T(p+vec2(f*1.5,1.5)))-L(T(p+vec2(f*1.5,-1.5))));}
+      c=c*.12+vec3(.1,1.,.85)*smoothstep(.15,.6,length(e));
+    } else if(fx==5) c=T(floor(p/18.)*18.+9.);
+    else if(fx==6) c=clamp(1.5-abs(4.*g-vec3(3.,2.,1.)),0.,1.);
+    else if(fx==7) c=1.-c;
+    else {
+      vec3 s=vec3(0.); float n=0.;
+      for(int x=-3;x<4;x++)for(int y=-3;y<4;y++){
+        vec2 o=vec2(float(x),float(y)); float w=exp(-dot(o,o)/8.);
+        s+=T(p+o*7.)*w; n+=w;}
+      c=mix(s/n,vec3(1.),.1);
+    }
+  }
+  gl_FragColor=vec4(c,1.);
+}`;
+function initGL(){
+  gl=glc.getContext('webgl',{preserveDrawingBuffer:true});
+  const p=gl.createProgram();
+  [[gl.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'],[gl.FRAGMENT_SHADER,FRAG]].forEach(([type,src])=>{
+    const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p,s);
+  });
+  gl.linkProgram(p);gl.useProgram(p);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+  for(const k of ['WRAP_S','WRAP_T'])gl.texParameteri(gl.TEXTURE_2D,gl['TEXTURE_'+k],gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  U=Object.fromEntries(['R','Q[0]','t','on','fx'].map(n=>[n,gl.getUniformLocation(p,n)]));
+}
+
+// ---------- tracking helpers ----------
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const mid=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
+const alpha=(cut,dt)=>1/(1+1/(2*Math.PI*cut*dt));
+function euro(f,k,x,dt){ // One Euro filter
+  const s=f[k]||(f[k]={x,d:0});
+  s.d+=alpha(1,dt)*((x-s.x)/dt-s.d);
+  s.x+=alpha(1.5+.01*Math.abs(s.d),dt)*(x-s.x);
+  return s.x;
+}
+function read(h,lm,dt){
+  const p=h.p=lm.map((q,i)=>({x:euro(h.f,'x'+i,(1-q.x)*W,dt),y:euro(h.f,'y'+i,q.y*H,dt)}));
+  const s=h.s=dist(p[0],p[9]);
+  const up=[8,12,16,20].map(i=>dist(p[i],p[0])>dist(p[i-2],p[0])*1.05);
+  h.fist=up.every(v=>!v);
+  h.open=up.every(v=>v)&&dist(p[4],p[17])>s;
+  h.pinch=!h.fist&&dist(p[4],p[8])<s*(h.pinch?.42:.26); // scales with hand size
+  h.peace=!h.pinch&&up[0]&&up[1]&&!up[2]&&!up[3];
+  const touch=i=>!h.pinch&&!h.fist&&dist(p[4],p[i])<s*.33;
+  const m=touch(12),k=touch(20);
+  h.midTap=m&&!h.mid;h.mid=m;
+  h.pinkyTap=k&&!h.pinky;h.pinky=k;
+}
+function endStroke(h,now){
+  const s=h.stroke;h.stroke=null;
+  if(!s||s.e||now-h.t>300||s.p.some(q=>dist(q,s.p[0])>20))return;
+  strokes=strokes.filter(x=>x!==s);dirty=true; // a tap, not a line
+  if(now-h.tapAt<400&&dist(h.tapPos,s.p[0])<70){A.color();h.tapAt=0}
+  else{h.tapAt=now;h.tapPos=s.p[0]}
+}
+
+function gestures(now){
+  const {L,R}=hands, both=L.p&&R.p&&L.pinch&&R.pinch;
+  if(both&&!latch&&dist(mid(L.p[4],L.p[8]),mid(R.p[4],R.p[8]))<(L.s+R.s)*.4){
+    strokes=strokes.filter(s=>s!==L.stroke&&s!==R.stroke);L.stroke=R.stroke=null;dirty=true;
+    latch=true;A.lens();
+  }
+  if(!L.pinch&&!R.pinch)latch=false;
+  if(shape&&!pinned){
+    quad=L.p&&R.p?[L.p[4],L.p[8],R.p[8],R.p[4]]:null;
+    past=past.filter(e=>now-e.t<350);
+    if(quad)past.push({t:now,q:quad});
+  }
+  const free=!shape||pinned;
+  for(const [id,h] of Object.entries(hands)){
+    if(!h.p)continue;
+    if(shape&&h.pinkyTap&&now-(h.cool||0)>300){h.cool=now;id==='R'?A.next():A.prev()}
+    if(h.midTap&&now-pinCool>600){
+      pinCool=now;
+      if(shape)A.pin();else if(id!==drawHand)A.brush();
+    }
+    const using=free&&!latch&&!both&&(h.pinch||h.fist);
+    if(h.stroke&&(!using||h.stroke.e!==h.fist))endStroke(h,now);
+    if(!using)continue;
+    const pt=h.fist?h.p[9]:mid(h.p[4],h.p[8]);
+    if(!h.stroke){
+      h.stroke={e:h.fist,c:COLORS[color][1],w:h.fist?h.s:SIZES[size][1],p:[pt]};
+      h.t=now;add(h.stroke);
+      if(!h.fist)drawHand=id;
+    }else{h.stroke.p.push(pt);dirty=true}
+  }
+  // both palms open: clear
+  if(free&&L.p&&R.p&&L.open&&R.open){
+    clearAt||=now;
+    if(now-clearAt>=2000){A.clear();clearAt=Infinity}
+  }else clearAt=0;
+  // peace sign: photo or recording
+  const n=[L,R].filter(h=>h.p&&h.peace).length;
+  if(!n){peaceN=0;peaceDone=false}
+  else if(n!==peaceN){peaceN=n;peaceAt=now}
+  else if(!peaceDone&&now-peaceAt>1500){peaceDone=true;n===2?A.record():A.photo()}
+}
+
+// ---------- rendering ----------
+function path(c,pts){
+  c.beginPath();c.moveTo(pts[0].x,pts[0].y);
+  for(let i=1;i<pts.length-1;i++){const m=mid(pts[i],pts[i+1]);c.quadraticCurveTo(pts[i].x,pts[i].y,m.x,m.y)}
+  const e=pts[pts.length-1];c.lineTo(e.x+.1,e.y);c.stroke();
+}
+function drawInk(){
+  ic.clearRect(0,0,W,H);ic.lineCap=ic.lineJoin='round';
+  for(const s of strokes){
+    if(s.clear){ic.clearRect(0,0,W,H);continue}
+    ic.globalCompositeOperation=s.e?'destination-out':'source-over';
+    ic.strokeStyle=s.c;ic.lineWidth=s.w;path(ic,s.p);
+  }
+  ic.globalCompositeOperation='source-over';dirty=false;
+}
+function skeleton(pts,links,col){
+  fc.strokeStyle=fc.fillStyle=col;fc.lineWidth=2;fc.shadowBlur=0;
+  for(const {start,end} of links){fc.beginPath();fc.moveTo(pts[start].x,pts[start].y);fc.lineTo(pts[end].x,pts[end].y);fc.stroke()}
+  for(const q of pts){fc.beginPath();fc.arc(q.x,q.y,3,0,7);fc.fill()}
+}
+function overlay(now,pose){
+  fc.clearRect(0,0,W,H);uc.clearRect(0,0,W,H);
+  if(shape&&quad){
+    fc.beginPath();quad.forEach(q=>fc.lineTo(q.x,q.y));fc.closePath();
+    fc.strokeStyle=pinned?'#ffd23f':'#00f5ff';fc.shadowColor=fc.strokeStyle;fc.shadowBlur=20;fc.lineWidth=4;fc.stroke();
+  }
+  if(skel){
+    for(const h of Object.values(hands))if(h.p)skeleton(h.p,HC,'#ffffffaa');
+    if(pose)skeleton(pose.map(q=>({x:(1-q.x)*W,y:q.y*H})),PC,'#ff3ea577');
+  }
+  for(const h of Object.values(hands)){
+    if(!h.p||(shape&&!pinned))continue;
+    const q=h.fist?h.p[9]:mid(h.p[4],h.p[8]);
+    uc.beginPath();uc.arc(q.x,q.y,h.fist?h.s/2:SIZES[size][1]/2+4,0,7);
+    uc.strokeStyle=h.fist?'#fff':COLORS[color][1];uc.lineWidth=2;uc.stroke();
+  }
+  if(clearAt&&clearAt!==Infinity){
+    uc.beginPath();uc.arc(W/2,H/2,60,-1.57,-1.57+6.283*(now-clearAt)/2000);
+    uc.strokeStyle='#ff2b55';uc.lineWidth=10;uc.stroke();
+  }
+}
+function hud(){
+  const hs=Object.values(hands), on=hs.some(h=>h.stroke&&!h.stroke.e), er=hs.some(h=>h.stroke&&h.stroke.e);
+  const dot=c=>`<i style="background:${c}"></i>`;
+  $('hud').innerHTML=[
+    ['Mode',shape?'SHAPE LENS MODE'+(pinned?' (pinned)':''):'DRAW MODE'],
+    ['Pen',dot(on?'#7cff4f':'#ff2b55')+(on?'ON':er?'OFF (erasing)':'OFF')],
+    ['Color',dot(COLORS[color][1])+COLORS[color][0]],
+    ['Brush',SIZES[size][0]],
+    ['Effect',`${effect+1}/9: ${FX[effect]}`],
+    ['FPS',Math.round(fps)+(rec?' ● REC':'')+(sound?'':' (muted)')]
+  ].map(([k,v])=>`<span>${k}</span><b>${v}</b>`).join('');
+}
+function frame(){
+  requestAnimationFrame(frame);
+  if(video.currentTime===lastVideo)return;
+  lastVideo=video.currentTime;
+  const now=performance.now(), dt=Math.max((now-last)/1000,.001);
+  last=now;fps+=(1/dt-fps)*.08;
+  const res=handModel.detectForVideo(video,now), found={};
+  res.landmarks.forEach((lm,i)=>{
+    // MediaPipe labels assume a mirrored input; the raw frame is not mirrored
+    let id=res.handedness[i][0].categoryName==='Left'?'R':'L';
+    if(found[id])id=id==='L'?'R':'L';
+    found[id]=lm;
+  });
+  for(const id of ['L','R']){
+    if(found[id])read(hands[id],found[id],dt);
+    else{endStroke(hands[id],now);hands[id]=fresh()}
+  }
+  const pose=skel?poseModel.detectForVideo(video,now).landmarks[0]:null;
+  if($('start').hidden)gestures(now);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,video);
+  gl.uniform2f(U.R,W,H);gl.uniform1f(U.t,now/1000%1000);
+  gl.uniform1i(U.on,shape&&quad?1:0);gl.uniform1i(U.fx,effect);
+  if(quad)gl.uniform2fv(U['Q[0]'],quad.flatMap(q=>[q.x,q.y]));
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  if(dirty)drawInk();
+  overlay(now,pose);
+  if(rec)compose();
+  if(shotAt){
+    if(now>=shotAt){
+      shotAt=0;if(!rec){out.width=W;out.height=H}
+      compose();out.toBlob(b=>save(b,'png'));beep(1200,1200,.15);
+    }else{uc.fillStyle='#fff';uc.font='600 120px sans-serif';uc.textAlign='center';uc.fillText(Math.ceil((shotAt-now)/1000),W/2,H/2)}
+  }
+  hud();
+}
+
+$('go').onclick=async()=>{
+  if(W){$('start').hidden=true;return}
+  const go=$('go'),msg=$('msg');go.disabled=true;
+  try{
+    ac=new AudioContext();
+    msg.textContent='Loading tracking models…';
+    const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {FilesetResolver,HandLandmarker,PoseLandmarker}=await import(base+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(base+'/wasm');
+    const opts=path=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/'+path,delegate:'GPU'},runningMode:'VIDEO'});
+    handModel=await HandLandmarker.createFromOptions(files,{...opts('hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'),numHands:2});
+    poseModel=await PoseLandmarker.createFromOptions(files,opts('pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'));
+    HC=HandLandmarker.HAND_CONNECTIONS;PC=PoseLandmarker.POSE_CONNECTIONS;
+    msg.textContent='Waiting for camera permission…';
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720}});
+    await video.play();
+    W=video.videoWidth;H=video.videoHeight;
+    for(const c of [glc,ink,fxl,ui]){c.width=W;c.height=H}
+    initGL();gl.viewport(0,0,W,H);
+    $('start').hidden=true;msg.textContent='';last=performance.now();frame();
+  }catch(e){
+    W=0;msg.textContent='Could not start: '+e.message+'. Check camera permission and internet, then try again.';
+  }
+  go.disabled=false;
+};
+</script>
+</body>
+</html>
